@@ -1,747 +1,436 @@
-/* eslint-disable @typescript-eslint/no-use-before-define */
-import requestModule from "request-promise";
-import * as req from "request";
-import { evaluate, Context } from "./lib/sandbox";
+import { CookieJar } from "tough-cookie";
 import decodeEmails from "./lib/email-decode";
-import { getDefaultHeaders, caseless } from "./lib/headers";
-import brotli from "./lib/brotli";
-import crypto from "crypto";
-import { deprecate } from "util";
-
-import { CaptchaError, CloudflareError, ParserError, RequestError } from "./errors";
-import Symbol from "es6-symbol";
-
-let debugging = false;
-const HOST = Symbol("host");
-
-declare namespace cloudscraper {
-    interface Options extends req.CoreOptions {
-        uri: string | req.UrlOptions;
-    }
-}
-
-export interface Options extends req.CoreOptions {
-    uri: string | req.UrlOptions;
-}
-
-async function request(options?: cloudscraper.Options, params?: DefaultParams, retries = 0): Promise<Response> {
-    const cloudscraper = defaults(params, requestModule);
-    const response = await cloudscraper({ ...options, resolveWithFullResponse: true }).catch((err) => {
-        if (err.response.isCloudflare && retries < (params?.challengesToSolve ?? 3)) {
-            return request(options, params, retries + 1);
-        } else {
-            // eslint-disable-next-line no-undef
-            return Promise.reject(err);
-        }
-    });
-    return response;
-}
-
-function defaults(params?: DefaultParams, self?: any) {
-    let defaultParams = {
-        requester: params?.requester ?? requestModule,
-        // Cookies should be enabled
-        jar: params?.jar ?? requestModule.jar(),
-        headers: params?.headers ?? getDefaultHeaders({ Host: HOST }),
-        // Reduce Cloudflare's timeout to cloudflareMaxTimeout if it is excessive
-        cloudflareMaxTimeout: params?.cloudflareMaxTimeout ?? 30000,
-        // followAllRedirects - follow non-GET HTTP 3xx responses as redirects
-        followAllRedirects: params?.followAllRedirects === false ?? true,
-        // Support only this max challenges in row. If CF returns more, throw an error
-        challengesToSolve: params?.challengesToSolve ??  3,
-        // Remove Cloudflare's email protection
-        decodeEmails: params?.decodeEmails === true ?? false,
-        // Support gzip encoded responses
-        gzip: params?.gzip === false ?? true,
-        agentOptions: {
-            // Removes a few problematic TLSv1.0 ciphers to avoid CAPTCHA
-            ciphers: params?.agentOptions?.ciphers ?? crypto.constants.defaultCipherList + ":!ECDHE+SHA:!AES128-SHA",
-        },
-    };
-
-    // Object.assign requires at least nodejs v4, request only test/supports v6+
-    defaultParams = Object.assign({}, defaultParams, params);
-
-    const cloudscraper = (requestModule as any).defaults.call(self, defaultParams, (options) => {
-        validateRequest(options);
-        return performRequest(options, true);
-    });
-
-    // There's no safety net here, any changes apply to all future requests
-    // that are made with this instance and derived instances.
-    cloudscraper.defaultParams = defaultParams;
-
-    // Expose the debug option
-    Object.defineProperty(cloudscraper, "debug", {
-        configurable: true,
-        enumerable: true,
-        set(value) {
-            requestModule.debug = debugging = true;
-        },
-        get() {
-            return debugging;
-        },
-    });
-
-    return cloudscraper;
-}
-
-function validateRequest(options: { realEncoding: string; encoding: null; challengesToSolve: number; cloudflareMaxTimeout: number; requester: any }) {
-    // Prevent overwriting realEncoding in subsequent calls
-    if (!("realEncoding" in options)) {
-        // Can't just do the normal options.encoding || 'utf8'
-        // because null is a valid encoding.
-        if ("encoding" in options) {
-            (options as any).realEncoding = (options as any).encoding;
-        } else {
-            (options as any).realEncoding = "utf8";
-        }
-    }
-
-    options.encoding = null;
-
-    if (isNaN(options.challengesToSolve)) {
-        throw new TypeError("Expected `challengesToSolve` option to be a number, " + "got " + typeof options.challengesToSolve + " instead.");
-    }
-
-    if (isNaN(options.cloudflareMaxTimeout)) {
-        throw new TypeError("Expected `cloudflareMaxTimeout` option to be a number, " + "got " + typeof options.cloudflareMaxTimeout + " instead.");
-    }
-
-    if (typeof options.requester !== "function") {
-        throw new TypeError("Expected `requester` option to be a function, got " + typeof options.requester + " instead.");
-    }
-}
-
-// This function is wrapped to ensure that we get new options on first call.
-// The options object is reused in subsequent calls when calling it directly.
-function performRequest(options: { requester: any; callback: any }, isFirstRequest: boolean) {
-    // This should be the default export of either request or request-promise.
-    const requester = options.requester;
-
-    // Note that request is always an instanceof ReadableStream, EventEmitter
-    // If the requester is request-promise, it is also thenable.
-    const request = requester(options);
-
-    // We must define the host header ourselves to preserve case and order.
-    if (request.getHeader("host") === HOST) {
-        request.setHeader("host", request.uri.host);
-    }
-
-    // If the requester is not request-promise, ensure we get a callback.
-    if (typeof request.callback !== "function") {
-        throw new TypeError("Expected a callback function, got " + typeof request.callback + " instead.");
-    }
-
-    // We only need the callback from the first request.
-    // The other callbacks can be safely ignored.
-    if (isFirstRequest) {
-        // This should be a user supplied callback or request-promise's callback.
-        // The callback is always wrapped/bound to the request instance.
-        options.callback = request.callback;
-    }
-
-    request.removeAllListeners("error").once("error", (error: any) => {
-        onRequestResponse(options as any, error, request.response, request.body);
-    });
-
-    request.removeAllListeners("complete").once("complete", (response: any, body: any) => {
-        onRequestResponse(options as any, null, response, body);
-    });
-
-    // Indicate that this is a cloudscraper request
-    request.cloudscraper = true;
-    return request;
-}
-
-// The argument convention is options first where possible, options
-// always before response, and body always after response.
-function onRequestResponse(
-    options: { callback: any; json: any },
-    error: null,
-    response:
-        | {
-              headers: any;
-              responseStartTime: number;
-              isCloudflare: boolean;
-              isHTML: boolean;
-              body: Buffer;
-              request: {
-                  _jsonReviver: ((this: any, key: string, value: any) => any) | undefined;
-              };
-          }
-        | undefined,
-    body: string | Buffer | undefined
-) {
-    const callback = options.callback;
-
-    // Encoding is null so body should be a buffer object
-    if (error || !body || !body.toString) {
-        // Pure request error (bad connection, wrong url, etc)
-        return callback(new RequestError(error, options, response));
-    }
-
-    const headers = caseless(response?.headers);
-
-    if (!response) {
-        response = {} as any;
-    }
-    response!.responseStartTime = Date.now();
-    response!.isCloudflare = /^(cloudflare|sucuri)/i.test("" + headers.server);
-    response!.isHTML = /text\/html/i.test("" + headers["content-type"]);
-
-    // If body isn't a buffer, this is a custom response body.
-    // eslint-disable-next-line no-undef
-    if (!Buffer.isBuffer(body)) {
-        return callback(null, response, body);
-    }
-
-    // Decompress brotli compressed responses
-    if (/\bbr\b/i.test("" + headers["content-encoding"])) {
-        if (!brotli.isAvailable) {
-            const cause = "Received a Brotli compressed response. Please install brotli";
-            return callback(new RequestError(cause, options, response));
-        }
-
-        try {
-            response!.body = body = brotli.decompress!(body);
-        } catch (error) {
-            return callback(new RequestError(error, options, response));
-        }
-
-        // Request doesn't handle brotli and would've failed to parse JSON.
-        if (options.json) {
-            try {
-                response!.body = body = JSON.parse(body as any, response!.request._jsonReviver);
-                // If successful, this isn't a challenge.
-                return callback(null, response, body);
-            } catch (error) {
-                // Request's debug will log the failure, no need to duplicate.
-            }
-        }
-    }
-
-    if (response!.isCloudflare && response!.isHTML) {
-        onCloudflareResponse(options as any, (response as any)!, (body as any)!);
-    } else {
-        onRequestComplete(options as any, response!, body!);
-    }
-}
-
-function onCloudflareResponse(options: { callback: any; onCaptcha: any }, response: { statusCode: number }, body: string | any[]) {
-    const callback = options.callback;
-
-    if (body.length < 1) {
-        // This is a 4xx-5xx Cloudflare response with an empty body.
-        return callback(new CloudflareError(response.statusCode, options, response));
-    }
-
-    const stringBody = body.toString();
-
-    if (!response) {
-        response = {} as any;
-    }
-
-    try {
-        validateResponse(options, response as any, stringBody);
-    } catch (error) {
-        if (error instanceof CaptchaError && typeof options.onCaptcha === "function") {
-            // Give users a chance to solve the reCAPTCHA via services such as anti-captcha.com
-            return onCaptcha(options, response as any, stringBody);
-        }
-
-        return callback(error);
-    }
-
-    const isChallenge = stringBody.indexOf("a = document.getElementById('jschl-answer');") !== -1;
-
-    if (isChallenge) {
-        return onChallenge(options as any, response as any, stringBody);
-    }
-
-    const isRedirectChallenge = stringBody.indexOf("You are being redirected") !== -1 || stringBody.indexOf("sucuri_cloudproxy_js") !== -1;
-
-    if (isRedirectChallenge) {
-        return onRedirectChallenge(options as any, response as any, stringBody);
-    }
-
-    // 503 status is always a challenge
-    if (response.statusCode === 503) {
-        return onChallenge(options as any, response as any, stringBody);
-    }
-
-    // All is good
-    onRequestComplete(options as any, response as any, body);
-}
-
-function detectRecaptchaVersion(body: string | string[]) {
-    // New version > Dec 2019
-    if (/__cf_chl_captcha_tk__=(.*)/i.test(body as string)) {
-        // Test for ver2 first, as it also has ver2 fields
-        return "ver2";
-        // Old version < Dec 2019
-    } else if (body.indexOf("why_captcha") !== -1 || /cdn-cgi\/l\/chk_captcha/i.test(body as string)) {
-        return "ver1";
-    }
-
-    return false;
-}
-
-function validateResponse(options: any, response: { isCaptcha: boolean }, body: string) {
-    // Finding captcha
-    // Old version < Dec 2019
-    const recaptchaVer = detectRecaptchaVersion(body);
-    if (recaptchaVer) {
-        // Convenience boolean
-        response.isCaptcha = true;
-        throw new CaptchaError("captcha", options, response);
-    }
-
-    // Trying to find '<span class="cf-error-code">1006</span>'
-    const match = body.match(/<\w+\s+class="cf-error-code">(.*)<\/\w+>/i);
-
-    if (match) {
-        const code = parseInt(match[1]);
-        throw new CloudflareError(code, options, response);
-    }
-
-    return false;
-}
-
-function onChallenge(
-    options: {
-        callback: any;
-        challengesToSolve: number;
-        cloudflareTimeout: string;
-        cloudflareMaxTimeout: number;
-        headers: { Referer: any };
-        uri: string;
-        form: {};
-        method: string;
-        qs: {};
-        baseUrl: undefined;
-    },
-    response: {
-        request: { uri: any };
-        challenge: string;
-        responseStartTime: number;
-    },
-    body: string
-) {
-    const callback = options.callback;
-    const uri = response.request.uri;
-    // The query string to send back to Cloudflare
-    const payload: any = {
-        /* s, jschl_vc, pass, jschl_answer */
-    };
-
-    let cause: string;
-    let error: { errorType: number };
-
-    if (options.challengesToSolve === 0) {
-        cause = "Cloudflare challenge loop";
-        error = new CloudflareError(cause, options, response);
-        error.errorType = 4;
-
-        return callback(error);
-    }
-
-    let timeout = parseInt(options.cloudflareTimeout);
-    let match: any;
-
-    match = body.match(/name="(.+?)" value="(.+?)"/);
-
-    if (match) {
-        const hiddenInputName = match[1];
-        payload[hiddenInputName] = match[2];
-    }
-
-    match = body.match(/name="jschl_vc" value="(\w+)"/);
-    if (!match) {
-        cause = "challengeId (jschl_vc) extraction failed";
-        return callback(new ParserError(cause, options, response));
-    }
-
-    // eslint-disable-next-line @typescript-eslint/camelcase
-    payload.jschl_vc = match[1];
-
-    match = body.match(/name="pass" value="(.+?)"/);
-    if (!match) {
-        cause = "Attribute (pass) value extraction failed";
-        return callback(new ParserError(cause, options, response));
-    }
-
-    payload.pass = match[1];
-
-    match = body.match(/getElementById\('cf-content'\)[\s\S]+?setTimeout.+?\r?\n([\s\S]+?a\.value\s*=.+?)\r?\n(?:[^{<>]*},\s*(\d{4,}))?/);
-    if (!match) {
-        cause = "setTimeout callback extraction failed";
-        return callback(new ParserError(cause, options, response));
-    }
-
-    if (isNaN(timeout)) {
-        if (match[2] !== undefined) {
-            timeout = parseInt(match[2]);
-
-            if (timeout > options.cloudflareMaxTimeout) {
-                if (debugging) {
-                    // eslint-disable-next-line no-undef
-                    console.warn("Cloudflare's timeout is excessive: " + timeout / 1000 + "s");
-                }
-
-                timeout = options.cloudflareMaxTimeout;
-            }
-        } else {
-            cause = "Failed to parse challenge timeout";
-            return callback(new ParserError(cause, options, response));
-        }
-    }
-
-    // Append a.value so it's always returned from the vm
-    response.challenge = match[1] + "; a.value";
-
-    try {
-        const ctx = new Context({ hostname: uri.hostname, body });
-        // eslint-disable-next-line @typescript-eslint/camelcase
-        payload.jschl_answer = evaluate(response.challenge, ctx);
-    } catch (error: any) {
-        error.message = "Challenge evaluation failed: " + error.message;
-        return callback(new ParserError(error, options, response));
-    }
-
-    if (isNaN(payload.jschl_answer)) {
-        cause = "Challenge answer is not a number";
-        return callback(new ParserError(cause, options, response));
-    }
-
-    // Prevent reusing the headers object to simplify unit testing.
-    options.headers = Object.assign({}, options.headers);
-    // Use the original uri as the referer and to construct the answer uri.
-    options.headers.Referer = uri.href;
-    // Check is form to be submitted via GET or POST
-    match = body.match(/id="challenge-form" action="(.+?)" method="(.+?)"/);
-    if (match && match[2] && match[2] === "POST") {
-        options.uri = uri.protocol + "//" + uri.host + match[1];
-        // Pass the payload using body form
-        options.form = payload;
-        options.method = "POST";
-    } else {
-        // Whatever is there, fallback to GET
-        options.uri = uri.protocol + "//" + uri.host + "/cdn-cgi/l/chk_jschl";
-        // Pass the payload using query string
-        options.qs = payload;
-    }
-    // Decrement the number of challenges to solve.
-    options.challengesToSolve -= 1;
-    // baseUrl can't be used in conjunction with an absolute uri
-    if (options.baseUrl !== undefined) {
-        options.baseUrl = undefined;
-    }
-    // Change required by Cloudflate in Jan-Feb 2020
-    options.uri = options.uri.replace(/&amp;/g, "&");
-
-    // Make request with answer after delay.
-    timeout -= Date.now() - response.responseStartTime;
-    // eslint-disable-next-line no-undef
-    setTimeout(performRequest, timeout, options, false);
-}
-
-// Parses the reCAPTCHA form and hands control over to the user
-function onCaptcha(
-    options: { callback: any; onCaptcha: any },
-    response: {
-        captcha: {
-            formMethod?: any;
-            formActionUri?: any;
-            submit?: any;
-            siteKey?: any;
-            uri?: any;
-            form?: {};
-            version?: string | boolean;
-        };
-        request: { uri: { href: any } };
-        rayId: any;
-    },
-    body: string
-) {
-    const recaptchaVer = detectRecaptchaVersion(body);
-    const isRecaptchaVer2 = recaptchaVer === "ver2";
-    const callback = options.callback;
-    // UDF that has the responsibility of returning control back to cloudscraper
-    const handler = options.onCaptcha;
-    // The form data to send back to Cloudflare
-    const payload: any = {
-        /* r|s, g-re-captcha-response */
-    };
-
-    let cause: string;
-    let match: any[] | null;
-
-    match = body.match(/<form(?: [^<>]*)? id=["']?challenge-form['"]?(?: [^<>]*)?>([\S\s]*?)<\/form>/);
-    if (!match) {
-        cause = "Challenge form extraction failed";
-        return callback(new ParserError(cause, options, response));
-    }
-
-    const form = match[1];
-
-    let siteKey: any;
-    let rayId: any; // only for ver 2
-
-    if (isRecaptchaVer2) {
-        match = body.match(/\sdata-ray=["']?([^\s"'<>&]+)/);
-        if (!match) {
-            cause = "Unable to find cloudflare ray id";
-            return callback(new ParserError(cause, options, response));
-        }
-        rayId = match[1];
-    }
-
-    match = body.match(/\sdata-sitekey=["']?([^\s"'<>&]+)/);
-    if (match) {
-        siteKey = match[1];
-    } else {
-        const keys: any[] = [];
-        const re = /\/recaptcha\/api2?\/(?:fallback|anchor|bframe)\?(?:[^\s<>]+&(?:amp;)?)?[Kk]=["']?([^\s"'<>&]+)/g;
-
-        while ((match = re.exec(body)) !== null) {
-            // Prioritize the explicit fallback siteKey over other matches
-            if (match[0].indexOf("fallback") !== -1) {
-                keys.unshift(match[1]);
-                if (!debugging) break;
-            } else {
-                keys.push(match[1]);
-            }
-        }
-
-        siteKey = keys[0];
-
-        if (!siteKey) {
-            cause = "Unable to find the reCAPTCHA site key";
-            return callback(new ParserError(cause, options, response));
-        }
-
-        if (debugging) {
-            // eslint-disable-next-line no-undef
-            console.warn("Failed to find data-sitekey, using a fallback:", keys);
-        }
-    }
-
-    // Everything that is needed to solve the reCAPTCHA
-    response.captcha = {
-        siteKey,
-        uri: response.request.uri,
-        form: payload,
-        version: recaptchaVer,
-    };
-
-    if (isRecaptchaVer2) {
-        response.rayId = rayId;
-
-        match = body.match(/id="challenge-form" action="(.+?)" method="(.+?)"/);
-        if (!match) {
-            cause = "Challenge form action and method extraction failed";
-            return callback(new ParserError(cause, options, response));
-        }
-        response.captcha.formMethod = match[2];
-        match = match[1].match(/\/(.*)/);
-        response.captcha.formActionUri = match?.[0];
-        payload.id = rayId;
-    }
-
-    Object.defineProperty(response.captcha, "url", {
-        configurable: true,
-        enumerable: false,
-        get: deprecate(function () {
-            return response.request.uri.href;
-        }, "captcha.url is deprecated. Please use captcha.uri instead."),
-    });
-
-    // Adding formData
-    match = form.match(/<input(?: [^<>]*)? name=[^<>]+>/g);
-    if (!match) {
-        cause = "Challenge form is missing inputs";
-        return callback(new ParserError(cause, options, response));
-    }
-
-    const inputs = match;
-    // Only adding inputs that have both a name and value defined
-    for (let name: (string | number)[], value: any[], i = 0; i < inputs.length; i++) {
-        name = inputs[i].match(/name=["']?([^\s"'<>]*)/);
-        if (name) {
-            value = inputs[i].match(/value=["']?([^\s"'<>]*)/);
-            if (value) {
-                payload[name[1]] = value[1];
-            }
-        }
-    }
-
-    // Sanity check
-    if (!payload.s && !payload.r) {
-        cause = "Challenge form is missing secret input";
-        return callback(new ParserError(cause, options, response));
-    }
-
-    if (debugging) {
-        // eslint-disable-next-line no-undef
-        console.warn("Captcha:", response.captcha);
-    }
-
-    // The callback used to green light form submission
-    // eslint-disable-next-line @typescript-eslint/no-this-alias
-    const submit = function (error: Error) {
-        if (error) {
-            // Pass an user defined error back to the original request call
-            return callback(new CaptchaError(error, options, response));
-        }
-
-        onSubmitCaptcha(options as any, response as any);
-    };
-
-    // This seems like an okay-ish API (fewer arguments to the handler)
-    response.captcha.submit = submit;
-
-    // We're handing control over to the user now.
-    const thenable = handler(options, response, body);
-    // Handle the case where the user returns a promise
-    if (thenable && typeof thenable.then === "function") {
-        thenable.then(submit, function (error: any) {
-            if (!error) {
-                // The user broke their promise with a falsy error
-                submit(new Error("Falsy error"));
-            } else {
-                submit(error);
-            }
-        });
-    }
-}
-
-function onSubmitCaptcha(
-    options: {
-        callback: any;
-        qs: { __cf_chl_captcha_tk__: any };
-        form: any;
-        method: any;
-        headers: { Referer: any };
-        uri: string;
-    },
-    response: {
-        request: { uri: any };
-        captcha: {
-            version: string;
-            form: { [x: string]: any };
-            formActionUri: string;
-            formMethod: string;
-        };
-    }
-) {
-    const callback = options.callback;
-    const uri = response.request.uri;
-    const isRecaptchaVer2 = response.captcha.version === "ver2";
-
-    if (!response.captcha.form["g-recaptcha-response"]) {
-        const cause = "Form submission without g-recaptcha-response";
-        return callback(new CaptchaError(cause, options, response));
-    }
-
-    if (isRecaptchaVer2) {
-        options.qs = {
-            // eslint-disable-next-line @typescript-eslint/camelcase
-            __cf_chl_captcha_tk__: response?.captcha.formActionUri.match(/__cf_chl_captcha_tk__=(.*)/)?.[1],
-        };
-
-        options.form = response.captcha.form;
-    } else {
-        (options as any).qs = response.captcha.form;
-    }
-
-    options.method = response.captcha.formMethod || "GET";
-
-    // Prevent reusing the headers object to simplify unit testing.
-    options.headers = Object.assign({}, options.headers);
-    // Use the original uri as the referer and to construct the form action.
-    options.headers.Referer = uri.href;
-    if (isRecaptchaVer2) {
-        options.uri = uri.protocol + "//" + uri.host + response.captcha.formActionUri;
-    } else {
-        options.uri = uri.protocol + "//" + uri.host + "/cdn-cgi/l/chk_captcha";
-    }
-
-    performRequest(options as any, false);
-}
-
-function onRedirectChallenge(
-    options: {
-        callback: any;
-        jar: {
-            setCookie: (arg0: any, arg1: any, arg2: { ignoreError: boolean }) => void;
-        };
-        challengesToSolve: number;
-    },
-    response: { request: { uri: any }; challenge: string },
-    body: string
-) {
-    const callback = options.callback;
-    const uri = response.request.uri;
-
-    const match = body.match(/S='([^']+)'/);
-    if (!match) {
-        const cause = "Cookie code extraction failed";
-        return callback(new ParserError(cause, options, response));
-    }
-
-    const base64EncodedCode = match[1];
-    // eslint-disable-next-line no-undef
-    response.challenge = Buffer.from(base64EncodedCode, "base64").toString("ascii");
-
-    try {
-        // Evaluate cookie setting code
-        const ctx = new Context();
-        evaluate(response.challenge, ctx);
-
-        options.jar.setCookie((ctx as any).options.document.cookie, uri.href, {
-            ignoreError: true,
-        });
-    } catch (error: any) {
-        error.message = "Cookie code evaluation failed: " + error.message;
-        return callback(new ParserError(error, options, response));
-    }
-
-    options.challengesToSolve -= 1;
-
-    performRequest(options as any, false);
-}
-
-function onRequestComplete(options: { callback: any; realEncoding: any; decodeEmails: any }, response: { isHTML: any; body: any }, body: { toString: (arg0: any) => any }) {
-    const callback = options.callback;
-
-    if (typeof options.realEncoding === "string") {
-        body = body.toString(options.realEncoding);
-        // The resolveWithFullResponse option will resolve with the response
-        // object. This changes the response.body so it is as expected.
-
-        if (response.isHTML && options.decodeEmails) {
-            body = decodeEmails(body as any);
-        }
-
-        response.body = body;
-    }
-
-    callback(null, response, body);
-}
-
-interface DefaultParams {
-    requester?: typeof requestModule;
-    jar?: any;
+import { caseless, DEFAULT_HEADERS } from "./lib/caseless";
+import { extractSucuriCookie, isAccessDeniedPage, isOrchestrateChallenge, isSucuriRedirect, shouldHandleChallenge } from "./lib/detect";
+import { dumpOnSolverFailure } from "./lib/debug-dump";
+import { isDebugShimEnabled, log, Logger, setDebugShim } from "./lib/logger";
+import { setCookiesOnJar } from "./lib/cookies";
+import { isSolverResult, OrchestrateChallengeContext, SolverResult } from "./lib/solver-types";
+import { AccessDeniedError, CloudflareError, FlareSolverrError, OrchestrateChallengeError, OrchestrateLoopError, ParserError, RequestError } from "./errors";
+import { Requester, TransportRequestOpts } from "./transport";
+import { resolveTransport } from "./transports/resolve";
+
+export type { Logger } from "./lib/logger";
+export type { CookieForJar, OrchestrateChallengeContext, OrchestrateSolverFn, SolverOptions, SolverResult } from "./lib/solver-types";
+export type { Requester, Transport, TransportRequestOpts, TransportResponse } from "./transport";
+export { isAccessDeniedPage, isOrchestrateChallenge, isSucuriRedirect, extractSucuriCookie, shouldHandleChallenge } from "./lib/detect";
+export { setCookiesOnJar } from "./lib/cookies";
+export { createPatchrightOrchestrateSolver, createPlaywrightOrchestrateSolver } from "./solvers/chromium";
+export { createBrowserlessOrchestrateSolver, createPuppeteerOrchestrateSolver } from "./solvers/puppeteer";
+export { createFlareSolverrOrchestrateSolver, destroyFlareSolverrSession } from "./solvers/flaresolverr";
+export { createDefaultOrchestrateSolver } from "./solvers/default";
+export { closeBrowserPool } from "./browser-pool";
+
+const HOST = "__CLOUDSCRAPER_HOST__";
+
+export interface Options {
+    uri?: string;
+    url?: string;
+    method?: string;
     headers?: Record<string, string>;
-    cloudflareMaxTimeout?: number;
+    form?: Record<string, string | number>;
+    formData?: Record<string, string | number>;
+    qs?: Record<string, string | number | undefined>;
+    json?: boolean | object;
+    body?: string | Buffer;
+    encoding?: BufferEncoding | null;
+    baseUrl?: string;
+    prefixUrl?: string;
+    timeout?: number;
+    retry?: number;
+    [key: string]: unknown;
+}
+
+export interface DefaultParams {
+    requester?: Requester;
+    jar?: CookieJar;
+    cookieJar?: CookieJar;
+    headers?: Record<string, string>;
     followAllRedirects?: boolean;
+    followRedirect?: boolean;
     challengesToSolve?: number;
     decodeEmails?: boolean;
     gzip?: boolean;
-    agentOptions?: {
-        ciphers: string;
+    decompress?: boolean;
+    timeout?: number;
+    retry?: number;
+    logger?: Logger;
+    debugDir?: string;
+    /** Proxy URL for the HTTP transport and browser solvers (http, https, socks4, socks5). */
+    proxy?: string;
+    /** impit browser profile, e.g. "chrome" or "chrome151". */
+    impersonate?: string;
+    /**
+     * When Cloudflare returns the "Just a moment..." (orchestrate) challenge, call this with the
+     * challenge URL and cookie jar. Prefer returning SolverResult (cookies + userAgent + optional body).
+     * A void return is still accepted: mutate cookieJar and the library will retry.
+     */
+    solveOrchestrateChallenge?: (context: OrchestrateChallengeContext) => Promise<SolverResult | void>;
+}
+
+interface InternalOptions extends Options {
+    realEncoding?: BufferEncoding;
+    challengesToSolve: number;
+    decodeEmails: boolean;
+    decompress: boolean;
+    followRedirect: boolean;
+    cookieJar?: CookieJar;
+    headers: Record<string, string>;
+    logger?: Logger;
+    debugDir?: string;
+    proxy?: string;
+    impersonate?: string;
+}
+
+interface ResponseLike {
+    headers: Record<string, string | string[] | undefined>;
+    statusCode: number;
+    body: Buffer | string;
+    request?: { uri: { href: string; host: string; hostname: string; protocol: string } };
+    responseStartTime?: number;
+    isCloudflare?: boolean;
+    isHTML?: boolean;
+}
+
+function normalizeUrl(opts: Options): string {
+    const url = opts.uri ?? opts.url;
+    if (typeof url !== "string") {
+        throw new TypeError("Expected `uri` or `url` option to be a string");
+    }
+    const base = opts.prefixUrl ?? opts.baseUrl ?? "";
+    return base ? new URL(url, base.endsWith("/") ? base : base + "/").href : url;
+}
+
+function normalizeRequestHeaders(headers: Record<string, string>, url: string): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(headers)) {
+        out[key.toLowerCase()] = value;
+    }
+    try {
+        out.host = new URL(url).host;
+    } catch {
+        delete out.host;
+    }
+    return out;
+}
+
+function lowercaseHeaders(headers: Record<string, string>): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(headers)) {
+        out[key.toLowerCase()] = value;
+    }
+    return out;
+}
+
+function buildTransportRequest(params: DefaultParams | undefined, opts: InternalOptions): { url: string; transportOpts: TransportRequestOpts } {
+    const url = normalizeUrl(opts);
+    const headers = normalizeRequestHeaders({ ...opts.headers }, url);
+    const timeout = opts.timeout ?? params?.timeout;
+    const retry = opts.retry ?? params?.retry;
+    const transportOpts: TransportRequestOpts = {
+        method: (opts.method as string) ?? "GET",
+        headers,
+        followRedirect: opts.followRedirect !== false,
+        timeout,
+        retry,
+    };
+    if (opts.qs && Object.keys(opts.qs).length > 0) {
+        transportOpts.searchParams = opts.qs as Record<string, string>;
+    }
+    const form = opts.form ?? opts.formData;
+    if (form && Object.keys(form).length > 0) {
+        transportOpts.form = form as Record<string, string>;
+    }
+    if (typeof opts.json === "object") {
+        transportOpts.json = opts.json;
+    }
+    if (opts.body != null) {
+        transportOpts.body = opts.body;
+    }
+    return { url, transportOpts };
+}
+
+function buildResponse(raw: { url: string; headers: Record<string, string | string[] | undefined>; statusCode: number; body: Buffer }): ResponseLike {
+    const requestUrl = new URL(raw.url);
+    return {
+        headers: raw.headers,
+        statusCode: raw.statusCode,
+        body: raw.body,
+        request: {
+            uri: {
+                href: requestUrl.href,
+                host: requestUrl.host,
+                hostname: requestUrl.hostname,
+                protocol: requestUrl.protocol,
+            },
+        },
+        responseStartTime: Date.now(),
     };
 }
+
+async function performRequest(options: InternalOptions, params: DefaultParams | undefined): Promise<{ response: ResponseLike; body: Buffer | string }> {
+    const merged = buildTransportRequest(params, options);
+    const cookieJar = options.cookieJar ?? params?.cookieJar ?? params?.jar ?? new CookieJar();
+    const transport = await resolveTransport(
+        {
+            requester: params?.requester,
+            impersonate: params?.impersonate ?? options.impersonate,
+            proxy: params?.proxy ?? options.proxy,
+            timeout: merged.transportOpts.timeout,
+            followRedirect: options.followRedirect,
+        },
+        cookieJar,
+    );
+
+    let raw: { url: string; headers: Record<string, string | string[] | undefined>; statusCode: number; body: Buffer };
+    try {
+        const res = await transport.request(merged.url, merged.transportOpts);
+        raw = {
+            url: res.url,
+            headers: res.headers,
+            statusCode: res.status,
+            body: res.body,
+        };
+    } catch (err: unknown) {
+        throw new RequestError(err, options, undefined);
+    }
+
+    const response = buildResponse(raw);
+    response.responseStartTime = Date.now();
+    const headersCaseless = caseless(response.headers);
+    response.isCloudflare = /^(cloudflare|sucuri|ddos-guard)/i.test(String(headersCaseless.server ?? ""));
+    response.isHTML = /text\/html/i.test(String(headersCaseless["content-type"] ?? ""));
+
+    const body: Buffer = response.body as Buffer;
+    const stringBody = body.toString("utf8");
+    if (shouldHandleChallenge({ headers: response.headers, statusCode: response.statusCode }, stringBody)) {
+        return onCloudflareResponse(options, params, response, body);
+    }
+    return onRequestComplete(options, response, body);
+}
+
+function onRequestComplete(options: InternalOptions, response: ResponseLike, body: Buffer | string | unknown): Promise<{ response: ResponseLike; body: Buffer | string }> {
+    const encoding = options.realEncoding ?? "utf8";
+    if (typeof body !== "string") {
+        const str = Buffer.isBuffer(body) ? body.toString(encoding) : String(body);
+        if (response.isHTML && options.decodeEmails) {
+            response.body = decodeEmails(str);
+        } else {
+            response.body = str;
+        }
+        return Promise.resolve({ response, body: response.body as string });
+    }
+    return Promise.resolve({ response, body: body as Buffer | string });
+}
+
+async function onCloudflareResponse(options: InternalOptions, params: DefaultParams | undefined, response: ResponseLike, body: Buffer): Promise<{ response: ResponseLike; body: Buffer | string }> {
+    if (body.length < 1) {
+        throw new CloudflareError(response.statusCode, options, response);
+    }
+    const stringBody = body.toString();
+    if (isAccessDeniedPage(stringBody)) {
+        throw new AccessDeniedError(options, response);
+    }
+    validateResponse(options, response, stringBody);
+
+    if (isOrchestrateChallenge(response, stringBody)) {
+        return onOrchestrateChallenge(options, params, response, stringBody);
+    }
+    if (isSucuriRedirect(stringBody)) {
+        return onRedirectChallenge(options, params, response, stringBody);
+    }
+    return onRequestComplete(options, response, body);
+}
+
+function encodePostData(opts: InternalOptions): string | undefined {
+    const form = opts.form ?? opts.formData;
+    if (form && Object.keys(form).length > 0) {
+        const sp = new URLSearchParams();
+        for (const [k, v] of Object.entries(form)) {
+            sp.append(k, String(v));
+        }
+        return sp.toString();
+    }
+    if (typeof opts.json === "object" && opts.json !== null) {
+        const sp = new URLSearchParams();
+        for (const [k, v] of Object.entries(opts.json as Record<string, unknown>)) {
+            if (v === undefined) continue;
+            sp.append(k, typeof v === "object" ? JSON.stringify(v) : String(v));
+        }
+        return sp.toString();
+    }
+    return undefined;
+}
+
+function validateResponse(_options: InternalOptions, response: ResponseLike, body: string): void {
+    const match = body.match(/<\w+\s+class="cf-error-code">(.*)<\/\w+>/i);
+    if (match) {
+        throw new CloudflareError(parseInt(match[1], 10), _options, response);
+    }
+}
+
+async function onOrchestrateChallenge(options: InternalOptions, params: DefaultParams | undefined, response: ResponseLike, body: string): Promise<{ response: ResponseLike; body: Buffer | string }> {
+    if (options.challengesToSolve <= 0) {
+        throw new OrchestrateLoopError(options, response);
+    }
+    const url = response.request?.uri?.href ?? normalizeUrl(options);
+    const cookieJar = options.cookieJar ?? params?.cookieJar ?? params?.jar ?? new CookieJar();
+    const solver = params?.solveOrchestrateChallenge;
+    if (typeof solver !== "function") {
+        throw new OrchestrateChallengeError(options, response);
+    }
+
+    const context: OrchestrateChallengeContext = {
+        url,
+        response,
+        body,
+        cookieJar,
+        debugDir: options.debugDir ?? params?.debugDir,
+        logger: options.logger ?? params?.logger,
+        proxy: params?.proxy ?? options.proxy,
+        impersonate: params?.impersonate ?? options.impersonate,
+        timeout: options.timeout ?? params?.timeout,
+        method: String(options.method ?? "GET").toUpperCase(),
+        postData: encodePostData(options),
+    };
+    log(context.logger, "warn", "Cloudflare orchestrate challenge detected. Calling solveOrchestrateChallenge...");
+
+    let result: SolverResult | void;
+    try {
+        result = await solver(context);
+    } catch (err) {
+        const extra: Record<string, string | Buffer | undefined> = {};
+        if (err instanceof FlareSolverrError && err.screenshot) {
+            extra["screenshot.png"] = Buffer.from(err.screenshot, "base64");
+        }
+        await dumpOnSolverFailure(context, err, extra);
+        throw err;
+    }
+
+    const newOptions: InternalOptions = {
+        ...options,
+        cookieJar,
+        challengesToSolve: options.challengesToSolve - 1,
+        headers: lowercaseHeaders(options.headers),
+    };
+
+    if (isSolverResult(result)) {
+        newOptions.headers["user-agent"] = result.userAgent;
+        if (result.cookies?.length) {
+            // A GET solver may return the already-rendered destination body.
+            // That response is valid even when Cloudflare did not persist a
+            // cf_clearance cookie; follow-up requests still require clearance.
+            await setCookiesOnJar(cookieJar, url, result.cookies, {
+                requireClearance: !(result.body != null && String(options.method ?? "GET").toUpperCase() === "GET"),
+            });
+        }
+        const method = String(options.method ?? "GET").toUpperCase();
+        if (result.body != null && method === "GET") {
+            let requestUri = response.request;
+            if (result.url) {
+                try {
+                    const u = new URL(result.url);
+                    requestUri = {
+                        uri: { href: u.href, host: u.host, hostname: u.hostname, protocol: u.protocol },
+                    };
+                } catch {
+                    /* keep original */
+                }
+            }
+            const synth: ResponseLike = {
+                headers: result.headers ?? { "content-type": "text/html" },
+                statusCode: result.status ?? 200,
+                body: Buffer.from(result.body),
+                request: requestUri,
+                isHTML: true,
+                responseStartTime: Date.now(),
+            };
+            return onRequestComplete(newOptions, synth, Buffer.from(result.body));
+        }
+    }
+
+    return performRequest(newOptions, params);
+}
+
+async function onRedirectChallenge(options: InternalOptions, params: DefaultParams | undefined, response: ResponseLike, body: string): Promise<{ response: ResponseLike; body: Buffer | string }> {
+    const uri = response.request!.uri;
+    const cookieStr = extractSucuriCookie(body);
+    if (!cookieStr) {
+        throw new ParserError("Cookie code extraction failed", options, response);
+    }
+    const jar = options.cookieJar ?? params?.cookieJar ?? params?.jar;
+    if (jar) {
+        await jar.setCookie(cookieStr, uri.href, { ignoreError: true });
+    }
+    const newOptions: InternalOptions = {
+        ...options,
+        challengesToSolve: options.challengesToSolve - 1,
+    };
+    return performRequest(newOptions, params);
+}
+
+async function request(options?: Options, params?: DefaultParams, retries = 0): Promise<{ body: Buffer | string; [key: string]: unknown }> {
+    const defaultParams: DefaultParams = {
+        cookieJar: params?.cookieJar ?? params?.jar ?? new CookieJar(),
+        headers: params?.headers ?? { ...DEFAULT_HEADERS, Host: HOST },
+        followRedirect: params?.followAllRedirects !== false,
+        challengesToSolve: params?.challengesToSolve ?? 3,
+        decodeEmails: params?.decodeEmails === true,
+        decompress: params?.gzip !== false && params?.decompress !== false,
+        logger: params?.logger,
+        debugDir: params?.debugDir,
+        proxy: params?.proxy,
+        impersonate: params?.impersonate,
+    };
+    Object.assign(defaultParams, params);
+
+    const merged: InternalOptions = {
+        ...defaultParams,
+        ...options,
+        realEncoding: typeof options?.encoding === "string" ? options.encoding : "utf8",
+        challengesToSolve: defaultParams.challengesToSolve ?? 3,
+        decodeEmails: defaultParams.decodeEmails ?? false,
+        decompress: defaultParams.decompress ?? true,
+        followRedirect: defaultParams.followRedirect ?? true,
+        headers: (options?.headers ?? defaultParams.headers ?? { ...DEFAULT_HEADERS, Host: HOST }) as Record<string, string>,
+        logger: defaultParams.logger,
+        debugDir: defaultParams.debugDir,
+        proxy: (options?.proxy as string | undefined) ?? defaultParams.proxy,
+        impersonate: (options?.impersonate as string | undefined) ?? defaultParams.impersonate,
+        timeout: options?.timeout ?? defaultParams.timeout,
+        retry: options?.retry ?? defaultParams.retry,
+    };
+
+    try {
+        const { response, body } = await performRequest(merged, defaultParams);
+        if (typeof merged.realEncoding === "string" && response.body !== undefined) {
+            return { ...response, body: response.body };
+        }
+        return { ...response, body };
+    } catch (err: unknown) {
+        if (err instanceof AccessDeniedError || err instanceof OrchestrateLoopError || err instanceof OrchestrateChallengeError || err instanceof ParserError || err instanceof CloudflareError || err instanceof FlareSolverrError) {
+            throw err;
+        }
+        const errObj = err as { response?: { isCloudflare?: boolean } };
+        const res = errObj?.response;
+        if (res?.isCloudflare && retries < (params?.challengesToSolve ?? 3)) {
+            return request(options, params, retries + 1);
+        }
+        throw err;
+    }
+}
+
+Object.defineProperty(request, "debug", {
+    configurable: true,
+    enumerable: true,
+    set(value: boolean) {
+        setDebugShim(!!value);
+    },
+    get() {
+        return isDebugShimEnabled();
+    },
+});
+
+export { AccessDeniedError, CloudflareError, FlareSolverrError, OrchestrateChallengeError, OrchestrateLoopError, ParserError, RequestError, errors } from "./errors";
 
 export default request;

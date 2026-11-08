@@ -1,6 +1,5 @@
-import * as os from "os";
-import * as original from "request-promise-core/errors";
-import * as http from "http";
+import * as os from "node:os";
+import * as http from "node:http";
 
 const EOL = os.EOL;
 
@@ -8,8 +7,7 @@ interface CloudflareErrorCodes {
     [key: number]: string;
 }
 
-const ERROR_CODES = {
-    // Non-standard 5xx server error HTTP status codes
+const ERROR_CODES: CloudflareErrorCodes = {
     520: "Web server is returning an unknown error",
     521: "Web server is down",
     522: "Connection timed out",
@@ -19,7 +17,6 @@ const ERROR_CODES = {
     526: "Invalid SSL certificate",
     527: "Railgun Listener to Origin Error",
     530: "Origin DNS error",
-    // Other codes
     1000: "DNS points to prohibited IP",
     1001: "DNS resolution error",
     1002: "Restricted or DNS points to Prohibited IP",
@@ -42,71 +39,129 @@ function format(lines: string[]): string {
 }
 
 const BUG_REPORT = format(["### Cloudflare may have changed their technique, or there may be a bug.", "### Bug Reports: https://github.com/codemanki/cloudscraper/issues", "### Check the detailed exception message that follows for the cause."]);
-class CustomError extends original.RequestError {
-    errorType: number;
 
-    constructor(cause: any, options?: any, response?: any) {
-        super(cause, options, response);
+class CustomError extends Error {
+    errorType: number;
+    options?: unknown;
+    response?: unknown;
+
+    constructor(cause: unknown, options?: unknown, response?: unknown) {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        super(message);
+        this.name = "RequestError";
         this.errorType = 0;
+        this.options = options;
+        this.response = response;
+        if (cause instanceof Error && cause.stack) {
+            this.cause = cause;
+        }
     }
 }
 
 export class RequestError extends CustomError {
-    name: string;
-    constructor(cause: any, options?: any, response?: any) {
+    override name = "RequestError";
+    override errorType = 0;
+
+    constructor(cause: unknown, options?: unknown, response?: unknown) {
         super(cause, options, response);
         this.name = "RequestError";
-        this.errorType = 0;
-    }
-}
-
-export class CaptchaError extends CustomError {
-    name: string;
-    constructor(cause: any, options?: any, response?: any) {
-        super(cause, options, response);
-        this.name = "CaptchaError";
-        this.errorType = 1;
     }
 }
 
 export class CloudflareError extends CustomError {
-    name: string;
-    message: string | undefined;
-    constructor(cause: any, options?: any, response?: any) {
+    override name = "CloudflareError";
+    override errorType = 2;
+    override message: string;
+
+    constructor(cause: unknown, options?: unknown, response?: unknown) {
         super(cause, options, response);
         this.name = "CloudflareError";
-        this.errorType = 2;
-
-        if (!isNaN(cause)) {
+        this.message = "";
+        if (typeof cause === "number" && !isNaN(cause)) {
             const description = ERROR_CODES[cause] || http.STATUS_CODES[cause];
             if (description) {
                 this.message = cause + ", " + description;
             }
         }
+        if (!this.message && cause instanceof Error) {
+            this.message = cause.message;
+        }
+        if (!this.message) {
+            this.message = String(cause);
+        }
     }
 }
 
 export class ParserError extends CustomError {
-    name: string;
-    message = "";
-    constructor(cause: any, options?: any, response?: any) {
+    override name = "ParserError";
+    override errorType = 3;
+    override message = "";
+
+    constructor(cause: unknown, options?: unknown, response?: unknown) {
         super(cause, options, response);
         this.name = "ParserError";
-        this.errorType = 3;
-        this.message = BUG_REPORT + this.message;
+        this.message = BUG_REPORT + (cause instanceof Error ? cause.message : String(cause));
     }
 }
 
-// The following errors originate from promise-core and its dependents.
-// Give them an errorType for consistency.
-original.StatusCodeError.prototype.errorType = 5;
-original.TransformError.prototype.errorType = 6;
+/**
+ * Thrown when Cloudflare returns the newer "Just a moment..." / orchestrate challenge.
+ * This challenge requires a real browser (or a clearance service). Provide
+ * solveOrchestrateChallenge in defaultParams to handle it (e.g. with patchright).
+ */
+export class OrchestrateChallengeError extends CustomError {
+    override name = "OrchestrateChallengeError";
+    override errorType = 7;
+    override message: string;
 
-// Export our custom errors along with StatusCodeError, etc.
+    constructor(options?: unknown, response?: unknown) {
+        super("Cloudflare orchestrate challenge (Just a moment...). " + "This challenge requires a browser. Pass solveOrchestrateChallenge in defaultParams, " + "e.g. using patchright to open the URL and capture cookies.", options, response);
+        this.name = "OrchestrateChallengeError";
+        this.message = "Cloudflare orchestrate challenge (Just a moment...). " + "Provide solveOrchestrateChallenge in defaultParams to solve it (e.g. with patchright).";
+    }
+}
+
+/** Hard Cloudflare/WAF block. Not retryable — do not launch a solver. */
+export class AccessDeniedError extends CustomError {
+    override name = "AccessDeniedError";
+    override errorType = 1;
+
+    constructor(options?: unknown, response?: unknown) {
+        super("Access denied by Cloudflare (IP/WAF block). This is not a solvable challenge.", options, response);
+        this.name = "AccessDeniedError";
+    }
+}
+
+/** Orchestrate solver exhausted challengesToSolve without a valid cf_clearance. Not retryable. */
+export class OrchestrateLoopError extends CustomError {
+    override name = "OrchestrateLoopError";
+    override errorType = 4;
+
+    constructor(options?: unknown, response?: unknown) {
+        super("Orchestrate challenge loop: solver did not produce cf_clearance within challengesToSolve.", options, response);
+        this.name = "OrchestrateLoopError";
+    }
+}
+
+/** FlareSolverr returned `{ status: "error" }` or was unreachable. Distinct from a missing local browser. */
+export class FlareSolverrError extends CustomError {
+    override name = "FlareSolverrError";
+    override errorType = 8;
+    screenshot?: string;
+
+    constructor(cause: unknown, options?: unknown, response?: unknown) {
+        super(cause, options, response);
+        this.name = "FlareSolverrError";
+        this.message = cause instanceof Error ? cause.message : String(cause);
+    }
+}
+
 export const errors = {
-    ...original,
-    RequestError: RequestError,
-    CaptchaError: CaptchaError,
-    ParserError: ParserError,
-    CloudflareError: CloudflareError,
+    RequestError,
+    ParserError,
+    CloudflareError,
+    OrchestrateChallengeError,
+    AccessDeniedError,
+    OrchestrateLoopError,
+    FlareSolverrError,
 };
